@@ -6,7 +6,7 @@ import {
 } from "@aws-sdk/client-s3";
 import type { BucketDefinition } from "../../src/steps-s3-copy-input";
 import { createS3ClientCache } from "../common/s3-client-builder";
-import { checkColdStorage } from "../common/constants";
+import { checkColdStorage, getThawParams } from "../common/constants";
 
 interface ThawParams {
   glacierFlexibleRetrievalThawDays?: number;
@@ -93,40 +93,12 @@ export async function handler(event: ThawObjectsEvent) {
 
       if (isColdStorage) {
         // Default to 1 day and Bulk tier unless overridden in thawParams
-        let days: number = 1;
-        let tier: Tier = "Bulk";
-
-        if (storageClass == "GLACIER") {
-          days =
-            event.BatchInput.thawParams.glacierFlexibleRetrievalThawDays ??
-            days;
-          tier =
-            event.BatchInput.thawParams.glacierFlexibleRetrievalThawSpeed ??
-            tier;
-        }
-        if (storageClass == "DEEP_ARCHIVE") {
-          days = event.BatchInput.thawParams.glacierDeepArchiveThawDays ?? days;
-          tier =
-            event.BatchInput.thawParams.glacierDeepArchiveThawSpeed ?? tier;
-        }
-        if (storageClass == "INTELLIGENT_TIERING") {
-          if (archiveStatus == "ARCHIVE_ACCESS") {
-            days =
-              event.BatchInput.thawParams.intelligentTieringArchiveThawDays ??
-              days;
-            tier =
-              event.BatchInput.thawParams.intelligentTieringArchiveThawSpeed ??
-              tier;
-          }
-          if (archiveStatus == "DEEP_ARCHIVE_ACCESS") {
-            days =
-              event.BatchInput.thawParams
-                .intelligentTieringDeepArchiveThawDays ?? days;
-            tier =
-              event.BatchInput.thawParams
-                .intelligentTieringDeepArchiveThawSpeed ?? tier;
-          }
-        }
+        const { retrievalSpeed, restoreWindowDays: days } = getThawParams(
+          storageClass,
+          archiveStatus,
+          event.BatchInput.thawParams,
+        );
+        const tier = retrievalSpeed as Tier;
         // DEBUG: Log restore settings chosen
         console.log(
           JSON.stringify({
