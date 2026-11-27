@@ -50,6 +50,14 @@ export type Performance = {
 };
 
 /**
+ * The S3 restore retrieval tiers (thaw speeds).
+ */
+export type ThawTier = "Bulk" | "Standard" | "Expedited";
+/**
+ * The tiers available for the Deep Archive classes (no Expedited).
+ */
+export type DeepArchiveThawTier = Exclude<ThawTier, "Expedited">;
+/**
  * The type that matches our expected input to the state machine.
  * This is more for internal consistency - it is not directly
  * used to define the "schema" of the state machine.
@@ -154,25 +162,32 @@ export type StepsS3CopyInvokeArguments = {
   /**
    * Optional thawing parameters. Missing `thawParams` is normalised to `{}` by the state machine,
    * and per-field defaults are applied by the thaw step Lambda (`*ThawDays` = 1, `*ThawSpeed` = "Bulk").
+   * The wait between thaw checks defaults to a value chosen from the tier and archive class.
    */
   readonly thawParams?: {
     readonly glacierFlexibleRetrievalThawDays?: number;
-    readonly glacierFlexibleRetrievalThawSpeed?:
-      | "Bulk"
-      | "Standard"
-      | "Expedited";
+    readonly glacierFlexibleRetrievalThawSpeed?: ThawTier;
 
     readonly glacierDeepArchiveThawDays?: number;
-    readonly glacierDeepArchiveThawSpeed?: "Bulk" | "Standard";
+    readonly glacierDeepArchiveThawSpeed?: DeepArchiveThawTier;
 
     readonly intelligentTieringArchiveThawDays?: number;
-    readonly intelligentTieringArchiveThawSpeed?:
-      | "Bulk"
-      | "Standard"
-      | "Expedited";
+    readonly intelligentTieringArchiveThawSpeed?: ThawTier;
 
     readonly intelligentTieringDeepArchiveThawDays?: number;
-    readonly intelligentTieringDeepArchiveThawSpeed?: "Bulk" | "Standard";
+    readonly intelligentTieringDeepArchiveThawSpeed?: DeepArchiveThawTier;
+
+    /**
+     * Optional override of how long to wait between checks for thawing to finish, in seconds.
+     * Must be set together with `thawMaxChecks`. When both are missing, the values
+     * come from the retrieval tier and archive class of the objects being thawed.
+     */
+    readonly thawCheckIntervalSeconds?: number;
+    /**
+     * Optional override of how many checks to make before a batch fails with ThawTimedOut.
+     * Must be set together with `thawCheckIntervalSeconds`.
+     */
+    readonly thawMaxChecks?: number;
   };
 
   /**
