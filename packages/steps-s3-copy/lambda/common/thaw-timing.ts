@@ -23,7 +23,8 @@ export type ArchiveFamily = "FLEXIBLE" | "DEEP";
  * Default thaw timing per archive family and tier.
  *
  * Each row covers the documented worst case for the restore plus a margin
- * (AWS S3 docs, "Understanding archive retrieval options"):
+ * (AWS S3 docs, "Understanding archive retrieval options":
+ * https://docs.aws.amazon.com/AmazonS3/latest/userguide/restoring-objects-retrieval-options.html):
  * - Flexible: Expedited 1-5 min, Standard 3-5 h, Bulk 5-12 h
  * - Deep: Standard within 12 h, Bulk within 48 h (Expedited is not available)
  *

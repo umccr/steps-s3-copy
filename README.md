@@ -83,8 +83,11 @@ export interface StepsS3CopyConstructProps {
 
   /**
    * Whether the stack should use duration/timeouts that are more suited
-   * to demonstration/development. i.e. minutes rather than hours for polling intervals,
-   * hours rather than days for copy time-outs.
+   * to demonstration/development. i.e. seconds rather than minutes for the wait
+   * for a writable destination bucket, days rather than weeks for the copy time-out.
+   *
+   * This does not affect thawing. The wait between thaw checks depends on the
+   * retrieval tier (or on thawParams).
    */
   readonly aggressiveTimes?: boolean;
 
@@ -283,6 +286,18 @@ export type StepsS3CopyInvokeArguments = {
 
     readonly intelligentTieringDeepArchiveThawDays?: number;
     readonly intelligentTieringDeepArchiveThawSpeed?: "Bulk" | "Standard";
+
+    /**
+     * Optional override of how long to wait between checks for thawing to finish, in seconds.
+     * Must be set together with `thawMaxChecks`. When both are missing, the values
+     * come from the retrieval tier and archive class of the objects being thawed.
+     */
+    readonly thawCheckIntervalSeconds?: number;
+    /**
+     * Optional override of how many checks to make before a batch fails with ThawTimedOut.
+     * Must be set together with `thawCheckIntervalSeconds`.
+     */
+    readonly thawMaxChecks?: number;
   };
 
   /**
@@ -489,7 +504,8 @@ single Lambda step (implemented by `ThawObjectsLambdaStepConstruct` and reused b
 Step Functions then checks `ThawingCount`. If any objects are still thawing, it waits and calls the
 Lambda again, which makes a polling loop until all objects in the batch are available. If they are
 still thawing after the maximum number of checks, the batch fails with `ThawTimedOut`. Any other
-error from the Lambda fails the batch straight away.
+error from the Lambda fails the batch straight away. See [Polling behaviour](#polling-behaviour)
+for how long it waits.
 
 4. if the object is already thawed, compares its restore `expiry-date` with `now + ThawDays` (the
    thaw days for its storage class). If it expires sooner, it re-issues `RestoreObject` to extend the
@@ -520,17 +536,30 @@ If a field is not provided in `thawParams`, the thaw step Lambda applies default
 If `thawParams` itself is omitted, it is normalised to `{}` by the state machine and all restore
 settings fall back to these defaults.
 
-**Polling behaviour**
+### Polling behaviour
 
-The wait between thaw checks and the maximum number of checks are controlled by the `aggressiveTimes` construct property:
+How often the thaw step checks, and how many times, depends on the archive class and retrieval tier.
+The Lambda returns the wait interval and the maximum number of checks, and the state machine uses them
+for the Wait and the limit. The timing is set per batch: a batch uses the values of its slowest object
+that is still thawing, and keeps them for all its checks. So a batch of Expedited objects checks every
+minute, while a batch of Deep Archive Bulk objects checks every hour.
 
-- `aggressiveTimes = false` (default): wait **1 hour** between checks, up to **50** checks (≈ 49 hours)
-- `aggressiveTimes = true`: wait **1 minute** between checks, up to **3** checks
+The defaults cover the documented worst case for each restore, plus a margin
+(see [Understanding archive retrieval options](https://docs.aws.amazon.com/AmazonS3/latest/userguide/restoring-objects-retrieval-options.html)):
 
-Note that `aggressiveTimes` is enabled for **development and testing only**, where restores are
-expected to complete quickly and faster feedback is desirable. However, if `aggressiveTimes: true` and
-a caller selects a slow retrieval tier (e.g. `Bulk`) via `thawParams`, the checks may be used up
-and the workflow can fail while the restore is still in progress.
+| Archive class                                                  | Tier      | Check every | Max checks | Waits up to |
+| -------------------------------------------------------------- | --------- | ----------- | ---------- | ----------- |
+| Glacier Flexible Retrieval, Intelligent-Tiering Archive Access | Expedited | 1 minute    | 10         | ~9 minutes  |
+| Glacier Flexible Retrieval, Intelligent-Tiering Archive Access | Standard  | 15 minutes  | 24         | ~5.75 hours |
+| Glacier Flexible Retrieval, Intelligent-Tiering Archive Access | Bulk      | 30 minutes  | 30         | ~14.5 hours |
+| Glacier Deep Archive, Intelligent-Tiering Deep Archive Access  | Standard  | 30 minutes  | 30         | ~14.5 hours |
+| Glacier Deep Archive, Intelligent-Tiering Deep Archive Access  | Bulk      | 1 hour      | 50         | ~49 hours   |
+
+These values are chosen to be sensible, so most callers do not need to change them. To override them, set
+**both** of these in `thawParams`, and they apply to every batch:
+
+- `thawCheckIntervalSeconds`: seconds to wait between checks (a whole number, 1 or more)
+- `thawMaxChecks`: checks to make before the batch fails with `ThawTimedOut` (a whole number, from 1 to 1000)
 
 ## Cost estimation
 
