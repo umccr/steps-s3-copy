@@ -45,8 +45,11 @@ export interface StepsS3CopyConstructProps {
 
   /**
    * Whether the stack should use duration/timeouts that are more suited
-   * to demonstration/development. i.e. minutes rather than hours for polling intervals,
-   * hours rather than days for copy time-outs.
+   * to demonstration/development. i.e. seconds rather than minutes for the wait
+   * for a writable destination bucket, days rather than weeks for the copy time-out.
+   *
+   * This does not affect thawing. The wait between thaw checks depends on the
+   * retrieval tier (or on thawParams).
    */
   readonly aggressiveTimes?: boolean;
 

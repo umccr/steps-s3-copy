@@ -347,7 +347,6 @@ export class StepsS3CopyConstruct extends Construct {
       "NeedThawSmall",
       {
         addThawStep: true,
-        aggressiveTimes: props.aggressiveTimes,
         writerRole: this._workingRole,
         inputPath: "$coordinateCopyResults.copySets.smallThaw",
         memorySize: props.smallCopyMemorySize,
@@ -356,7 +355,6 @@ export class StepsS3CopyConstruct extends Construct {
 
     const thawLargeCopierMap = new CopyMapConstruct(this, "NeedThawLarge", {
       addThawStep: true,
-      aggressiveTimes: props.aggressiveTimes,
       maxItemsPerBatch: 1,
       maxConcurrencyPath: invokeArg.performance("largeCopyConcurrency"),
       cluster: cluster,
