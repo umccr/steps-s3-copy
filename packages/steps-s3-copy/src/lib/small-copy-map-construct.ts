@@ -27,7 +27,6 @@ type Props = {
   readonly inputPath: string;
   readonly memorySize?: number;
   readonly addThawStep?: boolean;
-  readonly aggressiveTimes?: boolean;
 };
 
 /**
@@ -64,10 +63,7 @@ export class SmallObjectsCopyMapConstruct extends Construct {
         },
       );
 
-      entryState = thawStep.buildWaitLoop(
-        copyStep.invocableLambda,
-        props.aggressiveTimes,
-      );
+      entryState = thawStep.buildWaitLoop(copyStep.invocableLambda);
     } else {
       entryState = copyStep.invocableLambda;
     }

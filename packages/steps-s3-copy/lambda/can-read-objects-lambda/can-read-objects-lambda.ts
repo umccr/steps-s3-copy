@@ -6,7 +6,13 @@ import {
 } from "@aws-sdk/client-s3";
 import type { BucketDefinition } from "../../src/steps-s3-copy-input";
 import { createS3ClientCache } from "../common/s3-client-builder";
-import { checkColdStorage } from "../common/constants";
+import { checkColdStorage, getThawParams } from "../common/constants";
+import {
+  archiveFamily,
+  chooseThawTiming,
+  lookupThawTiming,
+  type ThawTiming,
+} from "../common/thaw-timing";
 
 interface ThawParams {
   glacierFlexibleRetrievalThawDays?: number;
@@ -20,6 +26,9 @@ interface ThawParams {
 
   intelligentTieringDeepArchiveThawDays?: number;
   intelligentTieringDeepArchiveThawSpeed?: Tier;
+  // optional overrides for how often and how many times we check for thawing to finish
+  thawCheckIntervalSeconds?: number;
+  thawMaxChecks?: number;
 }
 
 interface ThawObjectsEvent {
@@ -31,6 +40,10 @@ interface ThawObjectsEvent {
   };
   // number of times this step has already run for this batch (set by this lambda)
   ThawPass?: number;
+  // how long to wait between checks and how many checks to make. Chosen on the first
+  // pass and then carried through the loop unchanged
+  ThawWaitSeconds?: number;
+  ThawMaxChecks?: number;
 }
 
 /**
@@ -51,6 +64,9 @@ export async function handler(event: ThawObjectsEvent) {
 
   // count of how many of the passed in objects we are thawing
   let isThawing = 0;
+  // the check timing of each object that is thawing (used to pick the timing for the batch)
+  const thawingTimings: ThawTiming[] = [];
+  const thawParams = event.BatchInput.thawParams;
 
   const getClient = createS3ClientCache(event.BatchInput.bucketDefinitions);
 
@@ -67,6 +83,10 @@ export async function handler(event: ThawObjectsEvent) {
 
       const headResult = await client.send(headCommand);
 
+      const storageClass = headResult.StorageClass ?? "STANDARD";
+      const archiveStatus = headResult.ArchiveStatus;
+      const isColdStorage = checkColdStorage(storageClass, archiveStatus);
+
       // true if the object has already been thawed (and is readable right now)
       let alreadyRestored = false;
 
@@ -74,6 +94,18 @@ export async function handler(event: ThawObjectsEvent) {
         // the object is still being thawed
         if (headResult.Restore.includes('ongoing-request="true"')) {
           isThawing++;
+          // we can't tell which tier it was requested with, so use the one we would choose now
+          const { retrievalSpeed } = getThawParams(
+            storageClass,
+            archiveStatus,
+            thawParams,
+          );
+          thawingTimings.push(
+            lookupThawTiming(
+              archiveFamily(storageClass, archiveStatus),
+              retrievalSpeed,
+            ),
+          );
           continue;
         }
 
@@ -87,46 +119,14 @@ export async function handler(event: ThawObjectsEvent) {
       // now deal with the objects we have detected that are in storage classes needing restoring but where it
       // hasn't started yet
 
-      const storageClass = headResult.StorageClass ?? "STANDARD";
-      const archiveStatus = headResult.ArchiveStatus;
-      const isColdStorage = checkColdStorage(storageClass, archiveStatus);
-
       if (isColdStorage) {
         // Default to 1 day and Bulk tier unless overridden in thawParams
-        let days: number = 1;
-        let tier: Tier = "Bulk";
-
-        if (storageClass == "GLACIER") {
-          days =
-            event.BatchInput.thawParams.glacierFlexibleRetrievalThawDays ??
-            days;
-          tier =
-            event.BatchInput.thawParams.glacierFlexibleRetrievalThawSpeed ??
-            tier;
-        }
-        if (storageClass == "DEEP_ARCHIVE") {
-          days = event.BatchInput.thawParams.glacierDeepArchiveThawDays ?? days;
-          tier =
-            event.BatchInput.thawParams.glacierDeepArchiveThawSpeed ?? tier;
-        }
-        if (storageClass == "INTELLIGENT_TIERING") {
-          if (archiveStatus == "ARCHIVE_ACCESS") {
-            days =
-              event.BatchInput.thawParams.intelligentTieringArchiveThawDays ??
-              days;
-            tier =
-              event.BatchInput.thawParams.intelligentTieringArchiveThawSpeed ??
-              tier;
-          }
-          if (archiveStatus == "DEEP_ARCHIVE_ACCESS") {
-            days =
-              event.BatchInput.thawParams
-                .intelligentTieringDeepArchiveThawDays ?? days;
-            tier =
-              event.BatchInput.thawParams
-                .intelligentTieringDeepArchiveThawSpeed ?? tier;
-          }
-        }
+        const { retrievalSpeed, restoreWindowDays: days } = getThawParams(
+          storageClass,
+          archiveStatus,
+          thawParams,
+        );
+        const tier = retrievalSpeed as Tier;
         // DEBUG: Log restore settings chosen
         console.log(
           JSON.stringify({
@@ -186,8 +186,13 @@ export async function handler(event: ThawObjectsEvent) {
         // we can investigate)
 
         // an extension of an already restored object is readable now, so it must not
-        // trigger an IsThawingError retry (which would extend it again on every retry)
-        if (!alreadyRestored) isThawing++;
+        // count as thawing (the loop would wait and extend it again on every pass)
+        if (!alreadyRestored) {
+          isThawing++;
+          thawingTimings.push(
+            lookupThawTiming(archiveFamily(storageClass, archiveStatus), tier),
+          );
+        }
       }
     } catch (e: any) {
       // we actually gobble up any errors here (with just a print)
@@ -214,11 +219,24 @@ export async function handler(event: ThawObjectsEvent) {
     );
   }
 
+  // The timing is chosen on the first pass (when the restores are requested) and then
+  // carried through, so the limit does not shrink as the faster objects finish
+  const carriedTiming =
+    event.ThawWaitSeconds !== undefined && event.ThawMaxChecks !== undefined
+      ? {
+          intervalSeconds: event.ThawWaitSeconds,
+          maxChecks: event.ThawMaxChecks,
+        }
+      : undefined;
+  const timing = carriedTiming ?? chooseThawTiming(thawParams, thawingTimings);
+
   // Return original input (so downstream steps get the expected fields) plus
-  // the thawing count and the pass number, which the Steps loop reads
+  // the thawing count, the pass number and the loop timing, which the Steps loop reads
   return {
     ...event,
     ThawingCount: isThawing,
     ThawPass: (event.ThawPass ?? 0) + 1,
+    ThawWaitSeconds: timing.intervalSeconds,
+    ThawMaxChecks: timing.maxChecks,
   };
 }

@@ -48,7 +48,6 @@ type Props = {
   readonly containerDefinition: ContainerDefinition;
 
   readonly addThawStep?: boolean;
-  readonly aggressiveTimes?: boolean;
 };
 
 export class CopyMapConstruct extends Construct {
@@ -95,7 +94,7 @@ export class CopyMapConstruct extends Construct {
         },
       );
 
-      entryState = thawStep.buildWaitLoop(delayStep, props.aggressiveTimes);
+      entryState = thawStep.buildWaitLoop(delayStep);
     } else {
       entryState = delayStep;
     }

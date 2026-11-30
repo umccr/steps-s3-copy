@@ -1,4 +1,11 @@
-import { SFNClient, StartExecutionCommand } from "@aws-sdk/client-sfn";
+import {
+  DescribeExecutionCommand,
+  ListExecutionsCommand,
+  ListMapRunsCommand,
+  SFNClient,
+  StartExecutionCommand,
+  type DescribeExecutionOutput,
+} from "@aws-sdk/client-sfn";
 import {
   HeadObjectCommand,
   RestoreObjectCommand,
@@ -35,6 +42,10 @@ const COPY_THAW_DAYS = 3;
 const SHORT_WINDOW_DAYS = 1;
 // a long window is always more than COPY_THAW_DAYS from now
 const LONG_WINDOW_DAYS = 7;
+
+// the "thaw timeout" test uses a 60 second check interval and 2 checks, so the batch
+// should fail after about a minute of waiting
+const TIMEOUT_TEST_EXPECTED_SECONDS = 5 * 60;
 
 let state: TestSetupState;
 
@@ -299,4 +310,93 @@ test(
     );
   },
   (TEST_EXPECTED_SECONDS + PRE_THAW_EXPECTED_SECONDS) * 1000,
+);
+
+test(
+  "thawing fails with ThawTimedOut when the restore takes longer than the thaw checks",
+  async () => {
+    const sfnClient = new SFNClient({});
+
+    // a Bulk restore of a Glacier Flexible Retrieval object takes hours, so it
+    // cannot finish within the 2 checks we allow below
+    const key = `${state.testSrcPrefix}glacier-thaw-timeout.bin`;
+    await createTestObject(
+      state.workingBucket,
+      key,
+      256 * KiB,
+      0,
+      undefined,
+      "GLACIER",
+    );
+
+    await makeObjectDictionaryJsonl(
+      { [state.workingBucket]: [key] },
+      state.workingBucket,
+      state.testInstructionsAbsolute,
+    );
+
+    console.info("Triggering copy");
+    const executionStartResult = await sfnClient.send(
+      new StartExecutionCommand({
+        stateMachineArn: state.smArn,
+        // the first test already used the unique test id as the execution name
+        name: `${state.uniqueTestId}-thaw-timeout`,
+        input: JSON.stringify({
+          instructionsPrefix: state.testInstructionsFolder,
+          instructionsKey: state.testInstructionsKey,
+          destinationBucket: state.workingBucket,
+          destinationPrefix: `${state.testDestPrefix}thaw-timeout/`,
+          thawParams: {
+            glacierFlexibleRetrievalThawDays: 1,
+            glacierFlexibleRetrievalThawSpeed: "Bulk",
+            // check once a minute, and give up after 2 checks
+            thawCheckIntervalSeconds: 60,
+            thawMaxChecks: 2,
+          },
+        }),
+      }),
+    );
+
+    console.info("Waiting for copy to fail...");
+    const executionResult = await waitUntilStateMachineFinishes(
+      { client: sfnClient, maxWaitTime: TIMEOUT_TEST_EXPECTED_SECONDS },
+      { executionArn: executionStartResult.executionArn! },
+    );
+    const reason = executionResult.reason as DescribeExecutionOutput;
+    assert(
+      executionResult.state === WaiterState.FAILURE,
+      `Orchestration was expected to FAIL because the thaw took too long, but it got ${executionResult.state} (error=${reason?.error}, cause=${reason?.cause})`,
+    );
+
+    // the execution fails because the map run fails, so look at the failed
+    // child executions of the map runs to find the reason
+    const mapRuns = await sfnClient.send(
+      new ListMapRunsCommand({
+        executionArn: executionStartResult.executionArn!,
+      }),
+    );
+    const childErrors: (string | undefined)[] = [];
+    for (const mapRun of mapRuns.mapRuns ?? []) {
+      const children = await sfnClient.send(
+        new ListExecutionsCommand({
+          mapRunArn: mapRun.mapRunArn,
+          statusFilter: "FAILED",
+        }),
+      );
+      for (const child of children.executions ?? []) {
+        const described = await sfnClient.send(
+          new DescribeExecutionCommand({ executionArn: child.executionArn }),
+        );
+        childErrors.push(described.error);
+      }
+    }
+    console.info(`Failed child execution errors: ${childErrors.join(", ")}`);
+    assert(
+      childErrors.includes("ThawTimedOut"),
+      `Expected a failed batch with the ThawTimedOut error, but got: ${childErrors.join(
+        ", ",
+      )}`,
+    );
+  },
+  TIMEOUT_TEST_EXPECTED_SECONDS * 1000,
 );

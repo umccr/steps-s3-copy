@@ -34,28 +34,30 @@ export class ThawObjectsLambdaStepConstruct extends Construct {
 
   /**
    * Chains this step to `next`, looping with a Wait while any objects are
-   * still thawing. Fails the batch if it is still thawing after too many passes.
+   * still thawing. Fails the batch if it is still thawing after too many checks.
+   *
+   * The thaw lambda decides how long to wait and how many checks to make (from the
+   * archive class and retrieval tier, or from thawParams), and returns them as
+   * ThawWaitSeconds and ThawMaxChecks. The state machine run time is the
+   * final backstop for the loop.
    *
    * @returns the state to use as the entry point
    */
-  public buildWaitLoop(next: IChainable, aggressiveTimes?: boolean): State {
-    const interval = aggressiveTimes ? Duration.minutes(1) : Duration.hours(1);
-    // The slowest documented restore is Bulk on Deep Archive, within 48 hours (AWS S3 docs).
-    // Objects over 5 TB restore more slowly, but S3 objects are limited to 5 TB, so we ignore that.
-    // The cap is just over that, and it also guards against looping forever.
-    const maxPasses = aggressiveTimes ? 3 : 50;
-
-    const wait = new Wait(this, this.node.id + "WaitForThaw", {
-      time: WaitTime.duration(interval),
+  public buildWaitLoop(next: IChainable): State {
+    const wait = Wait.jsonata(this, this.node.id + "WaitForThaw", {
+      time: WaitTime.seconds("{% $states.input.ThawWaitSeconds %}"),
     });
-    const tooLong = new Fail(this, this.node.id + "ThawTimedOut", {
+    const tooLong = Fail.jsonata(this, this.node.id + "ThawTimedOut", {
       error: "ThawTimedOut",
-      cause: `Objects were still thawing after ${maxPasses} checks`,
+      cause:
+        '{% "Objects were still thawing after " & $string($states.input.ThawMaxChecks) & " checks" %}',
     });
     const choice = Choice.jsonata(this, this.node.id + "StillThawing")
       .when(Condition.jsonata("{% $states.input.ThawingCount = 0 %}"), next)
       .when(
-        Condition.jsonata(`{% $states.input.ThawPass >= ${maxPasses} %}`),
+        Condition.jsonata(
+          "{% $states.input.ThawPass >= $states.input.ThawMaxChecks %}",
+        ),
         tooLong,
       )
       .otherwise(wait);
