@@ -1,12 +1,17 @@
 import { SFNClient, StartExecutionCommand } from "@aws-sdk/client-sfn";
-import { S3Client, HeadObjectCommand } from "@aws-sdk/client-s3";
-import { makeObjectDictionaryJsonl } from "./util.mjs";
+import {
+  S3Client,
+  HeadObjectCommand,
+  GetObjectCommand,
+} from "@aws-sdk/client-s3";
+import { makeInstructionsJsonl } from "./util.mjs";
 import { waitUntilStateMachineFinishes } from "./lib/steps-waiter.mjs";
 import { WaiterState } from "@smithy/util-waiter";
 import { beforeAll, test } from "bun:test";
 import { testSetup, type TestSetupState } from "./setup.js";
 import assert from "node:assert";
 import { KiB } from "./lib/suffixes.js";
+import { DEFAULT_SUMMARY_CSV_KEY } from "../packages/steps-s3-copy/src/steps-s3-copy-input";
 import {
   createTestObject,
   type TestObject,
@@ -17,6 +22,10 @@ import {
 //  but with a focus on testing the report generation in the different cases considered:
 
 const TEST_EXPECTED_SECONDS = 2 * 60;
+
+const SAME_NAME_FILE = "same-name.bin";
+const SAME_NAME_PREFIX_1 = "prefix_1/";
+const SAME_NAME_PREFIX_2 = "prefix_2/";
 
 const copyReportFileName = "COPY_REPORT.html";
 const dryRunReportFileName = "DRY_RUN_REPORT.html";
@@ -35,6 +44,14 @@ beforeAll(async () => {
       sizeInBytes: 256 * KiB,
     },
     [`standard-single-part_3.bin`]: {
+      sizeInBytes: 256 * KiB,
+    },
+    // two objects with the same basename in different source prefixes. They are copied
+    // to different destination folders, and both must appear in the report
+    [`${SAME_NAME_PREFIX_1}${SAME_NAME_FILE}`]: {
+      sizeInBytes: 256 * KiB,
+    },
+    [`${SAME_NAME_PREFIX_2}${SAME_NAME_FILE}`]: {
       sizeInBytes: 256 * KiB,
     },
   };
@@ -61,10 +78,21 @@ beforeAll(async () => {
       (n) => `${state.testSrcPrefix}${n}`,
     );
 
-    await makeObjectDictionaryJsonl(
-      {
-        [state.workingBucket]: testObjectKeys,
-      },
+    await makeInstructionsJsonl(
+      testObjectKeys.map((sourceKey) => {
+        const sameNamePrefix = [SAME_NAME_PREFIX_1, SAME_NAME_PREFIX_2].find(
+          (p) => sourceKey === `${state.testSrcPrefix}${p}${SAME_NAME_FILE}`,
+        );
+        return {
+          sourceBucket: state.workingBucket,
+          sourceKey,
+          // same-named objects go to different destination folders so they do not
+          // overwrite each other in the copy
+          ...(sameNamePrefix && {
+            destinationRelativeFolderKey: sameNamePrefix,
+          }),
+        };
+      }),
       state.workingBucket,
       state.testInstructionsAbsolute,
     );
@@ -131,6 +159,31 @@ test(
         Bucket: state.workingBucket,
         Key: retainedReportKey,
       }),
+    );
+
+    // Objects with the same basename but different destination folders must each get
+    // their own row in the summary CSV (the report used to key by basename and lose one)
+    const csvObject = await s3Client.send(
+      new GetObjectCommand({
+        Bucket: state.workingBucket,
+        Key: `${state.testDestPrefix}${DEFAULT_SUMMARY_CSV_KEY}`,
+      }),
+    );
+    const csvContent = await csvObject.Body!.transformToString();
+
+    for (const prefix of [SAME_NAME_PREFIX_1, SAME_NAME_PREFIX_2]) {
+      const expectedDestination = `s3://${state.workingBucket}/${state.testDestPrefix}${prefix}${SAME_NAME_FILE}`;
+      assert(
+        csvContent.includes(expectedDestination),
+        `Summary CSV is missing a row for ${expectedDestination}\n${csvContent}`,
+      );
+    }
+
+    // 3 standard objects + 2 same-named objects + header
+    assert.equal(
+      csvContent.trim().split("\n").length,
+      6,
+      "Summary CSV row count does not match the objects copied + header",
     );
   },
   TEST_EXPECTED_SECONDS * 1000,
