@@ -145,8 +145,12 @@ Note that by default copy instructions will place objects directly into the dest
 and destination folder (see "Invoking" below). That is, the directory structure of the
 source objects will not be replicated into the destination - just the base file name.
 
-However, the instructions have two fields that can be used to create directory
-structures in the destination (only one of which can be used on any single copy instruction).
+This works like `cp`: if two source objects have the same base name (for example
+`prefix1/file` and `prefix2/file`) and end up at the same destination key, the later copy
+overwrites the earlier one.
+
+To avoid this, or to create a directory structure in the destination, the instructions
+have two fields you can use (only one of which can be used on any single copy instruction).
 
 ### Invoking the Steps orchestration
 
