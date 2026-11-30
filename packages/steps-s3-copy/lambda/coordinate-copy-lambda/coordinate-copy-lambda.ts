@@ -139,6 +139,9 @@ export async function handler(event: LambdaEvent) {
     format: "lines",
   });
 
+  // fail before any copy if two objects would end up at the same destination key
+  assertNoDestinationCollisions(df);
+
   const stats = await computeStats(df);
 
   // Defining the copy sets based on the size of the objects and their storage class (cold or no)
@@ -193,6 +196,31 @@ export async function handler(event: LambdaEvent) {
       ),
     },
   };
+}
+
+export class DestinationCollisionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DestinationCollisionError";
+  }
+}
+
+/**
+ * Throws a DestinationCollisionError if more than one object in the copy resolves
+ * to the same destination key (which would otherwise mean one silently overwrites
+ * the other). This includes the same source object being listed twice.
+ *
+ * @param df a dataframe of all objects to copy (must have a destinationKey column)
+ * @privateRemarks exported so it is accessible to unit tests
+ */
+export function assertNoDestinationCollisions(df: pl.DataFrame) {
+  const collisions = df.filter(pl.col("destinationKey").isDuplicated());
+
+  if (collisions.height === 0) return;
+
+  throw new DestinationCollisionError(
+    `${collisions.height} objects would be copied to a destination key already used by another object.`,
+  );
 }
 
 /**
