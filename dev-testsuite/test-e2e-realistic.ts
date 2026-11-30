@@ -33,6 +33,10 @@ const TEST_EXPECTED_SECONDS = 60 * 10;
 const missingInstructionsKey = "objects-to-copy-with-missing.jsonl";
 const missingObjectKey = "does-not-exist";
 
+// A separate instructions list with two objects that share a basename in different source
+// prefixes, and so resolve to the same destination key.
+const collisionInstructionsKey = "objects-to-copy-with-collision.jsonl";
+
 let state: TestSetupState;
 
 beforeAll(async () => {
@@ -55,6 +59,19 @@ beforeAll(async () => {
     { [state.workingBucket]: missingBatchKeys },
     state.workingBucket,
     `${state.workingBucketPrefix}${state.testInstructionsFolder}${missingInstructionsKey}`,
+  );
+
+  // create two objects with the same basename in different source prefixes
+  const collisionKey1 = `${state.testSrcPrefix}collision/prefix_1/same-name.bin`;
+  const collisionKey2 = `${state.testSrcPrefix}collision/prefix_2/same-name.bin`;
+
+  await createTestObject(state.workingBucket, collisionKey1, 256 * KiB, 0);
+  await createTestObject(state.workingBucket, collisionKey2, 256 * KiB, 0);
+
+  await makeObjectDictionaryJsonl(
+    { [state.workingBucket]: [collisionKey1, collisionKey2] },
+    state.workingBucket,
+    `${state.workingBucketPrefix}${state.testInstructionsFolder}${collisionInstructionsKey}`,
   );
 });
 
@@ -248,6 +265,51 @@ test(
     assert(
       executionResult.state === WaiterState.FAILURE,
       `Orchestration was expected to FAIL at the HeadObjects gate, but it got ${executionResult.state} (error=${reason?.error}, cause=${reason?.cause})`,
+    );
+  },
+  TEST_EXPECTED_SECONDS * 1000,
+);
+
+test(
+  "copy fails when destination keys collide",
+  async () => {
+    const sfnClient = new SFNClient({});
+
+    console.info("Triggering copy with colliding destination keys");
+
+    const executionStartResult = await sfnClient.send(
+      new StartExecutionCommand({
+        stateMachineArn: state.smArn,
+        name: `${state.uniqueTestId}-collision`,
+        input: JSON.stringify({
+          instructionsPrefix: state.testInstructionsFolder,
+          instructionsKey: collisionInstructionsKey,
+          destinationBucket: state.workingBucket,
+          destinationPrefix: state.testDestPrefix,
+        }),
+      }),
+    );
+
+    console.info("Waiting for copy to fail...");
+
+    const executionResult = await waitUntilStateMachineFinishes(
+      { client: sfnClient, maxWaitTime: TEST_EXPECTED_SECONDS },
+      {
+        executionArn: executionStartResult.executionArn!,
+      },
+    );
+
+    const reason = executionResult.reason as DescribeExecutionOutput;
+
+    assert(
+      executionResult.state === WaiterState.FAILURE,
+      `Orchestration was expected to FAIL because of colliding destination keys, but it got ${executionResult.state} (error=${reason?.error}, cause=${reason?.cause})`,
+    );
+
+    assert.equal(
+      reason?.error,
+      "DestinationCollisionError",
+      `Orchestration failed with an unexpected error (cause=${reason?.cause})`,
     );
   },
   TEST_EXPECTED_SECONDS * 1000,
